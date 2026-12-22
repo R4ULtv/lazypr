@@ -8,6 +8,7 @@ import {
   MAX_TITLE_LENGTH,
   MIN_DESCRIPTION_LENGTH,
   MIN_TITLE_LENGTH,
+  type PromptInput,
 } from "./prompts";
 
 export const MODEL_NAME = "Qwen 3.8 27B";
@@ -95,14 +96,17 @@ const chatCompletionSchema = z.object({
 });
 
 const apiErrorSchema = z.object({
-  error: z.union([z.string(), z.object({ message: z.string().optional() })]).optional(),
+  error: z
+    .union([z.string(), z.object({ message: z.string().optional(), code: z.string().nullish() })])
+    .optional(),
   message: z.string().optional(),
 });
 
 class ProviderRequestError extends Error {
   constructor(
     message: string,
-    readonly retryable: boolean,
+    readonly recovery: "stop" | "retry" | "json_object",
+    readonly retryAfterMs = 0,
   ) {
     super(message);
   }
@@ -145,24 +149,32 @@ export async function validateProviderApiKey(): Promise<void> {
   }
 }
 
-async function readApiError(response: Response): Promise<string> {
+async function readApiError(response: Response) {
   const fallback = response.statusText || "Unknown API error";
 
   try {
     const body = apiErrorSchema.parse(await response.json());
 
-    if (typeof body.error === "string") return body.error;
-    if (body.error?.message) return body.error.message;
-    if (body.message) return body.message;
+    if (typeof body.error === "string") return { message: body.error };
+    return { message: body.error?.message || body.message || fallback, code: body.error?.code };
   } catch {
     // The provider did not return JSON. Use the HTTP status text instead.
   }
 
-  return fallback;
+  return { message: fallback };
 }
 
 function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+function retryDelayMs(response: Response): number {
+  const value = response.headers.get("retry-after");
+  if (response.status !== 429 || !value) return 0;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? 0 : Math.max(0, date - Date.now());
 }
 
 function buildResponseFormat(availableLabels: string[]) {
@@ -196,12 +208,27 @@ function buildLabelsSchema(availableLabels: string[]) {
     });
 }
 
+function validationFeedback(error: z.ZodError): string {
+  // Only send our own constraints back, never the rejected model output.
+  const fields = new Set(error.issues.map((issue) => issue.path[0]));
+  return [
+    fields.has("title") && `Use a title of ${MIN_TITLE_LENGTH}-${MAX_TITLE_LENGTH} characters.`,
+    fields.has("description") &&
+      `Write at least ${MIN_DESCRIPTION_LENGTH} characters in the description.`,
+    fields.has("labels") && "Choose at least one label from availableLabels.",
+    fields.has(undefined) && "Return only the three required fields in one JSON object.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 async function requestPullRequest(
   provider: ProviderConfig,
   apiKey: string,
   prompt: string,
   availableLabels: string[],
   timeout: number,
+  useJsonObject: boolean,
 ): Promise<unknown> {
   let response: Response;
 
@@ -220,93 +247,159 @@ async function requestPullRequest(
           { role: "system", content: getSystemPrompt() },
           { role: "user", content: prompt },
         ],
-        response_format: buildResponseFormat(availableLabels),
+        response_format: useJsonObject
+          ? { type: "json_object" }
+          : buildResponseFormat(availableLabels),
       }),
       signal: AbortSignal.timeout(timeout),
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : "Network request failed";
-    throw new ProviderRequestError(`${provider.name} request failed: ${detail}`, true);
+    throw new ProviderRequestError(`${provider.name} request failed: ${detail}`, "retry");
   }
 
   if (!response.ok) {
-    const detail = await readApiError(response);
+    const { message, code } = await readApiError(response);
+    // Groq can reject the model's generated JSON as a 400 even on a valid request.
+    if (
+      provider.name === "groq" &&
+      response.status === 400 &&
+      (code === "json_validate_failed" ||
+        /^(Failed to generate JSON|Generated JSON does not match the expected schema)\b/i.test(
+          message,
+        ))
+    ) {
+      throw new ProviderRequestError(
+        "groq failed to generate JSON matching the pull request schema (400)",
+        "json_object",
+      );
+    }
+    const retryAfterMs = retryDelayMs(response);
     throw new ProviderRequestError(
-      `${provider.name} request failed (${response.status}): ${detail}`,
-      isRetryableStatus(response.status),
+      `${provider.name} request failed (${response.status}): ${message}`,
+      isRetryableStatus(response.status) && retryAfterMs <= timeout ? "retry" : "stop",
+      retryAfterMs,
     );
   }
 
   try {
     return await response.json();
   } catch {
-    throw new ProviderRequestError(`${provider.name} returned an invalid JSON response`, true);
+    throw new ProviderRequestError(`${provider.name} returned an invalid JSON response`, "retry");
   }
+}
+
+function hasRepeatedParagraph(description: string): boolean {
+  const paragraphs = description.split(/\r?\n\s*\r?\n/).map((text) => text.trim());
+  return paragraphs.some(
+    (text, index) => text.length >= MIN_DESCRIPTION_LENGTH && text === paragraphs[index - 1],
+  );
 }
 
 async function generateWithRetries(
   provider: ProviderConfig,
   apiKey: string,
-  prompt: string,
-  availableLabels: string[],
+  input: PromptInput,
   timeout: number,
   maxRetries: number,
 ): Promise<GenerationResult> {
+  const prompt = buildPrompt(input);
+  const { availableLabels } = input;
   const pullRequestSchema = z
     .object({
-      title: z.string().min(MIN_TITLE_LENGTH).max(MAX_TITLE_LENGTH),
-      description: z.string().min(MIN_DESCRIPTION_LENGTH),
+      title: z.string().trim().min(MIN_TITLE_LENGTH).max(MAX_TITLE_LENGTH),
+      description: z.string().trim().min(MIN_DESCRIPTION_LENGTH),
       labels: buildLabelsSchema(availableLabels).min(1),
     })
     .strict();
 
-  let lastError: unknown;
+  let useJsonObject = false;
+  const outputRecovery = provider.name === "groq" ? "json_object" : "retry";
+  let retryHint = "";
 
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
     try {
-      const payload = chatCompletionSchema.parse(
-        await requestPullRequest(provider, apiKey, prompt, availableLabels, timeout),
+      const payload = chatCompletionSchema.safeParse(
+        await requestPullRequest(
+          provider,
+          apiKey,
+          prompt + retryHint,
+          availableLabels,
+          timeout,
+          useJsonObject,
+        ),
       );
-      const choice = payload.choices[0];
+      if (!payload.success) {
+        throw new ProviderRequestError(
+          `${provider.name} returned an invalid chat completion`,
+          "retry",
+        );
+      }
+      const choice = payload.data.choices[0];
+      if (choice?.finish_reason === "length") {
+        retryHint =
+          "\n\nThe previous response was cut off. Keep the description concise and complete the JSON object.";
+        throw new ProviderRequestError(
+          `${provider.name} reached the output token limit before completing the pull request`,
+          outputRecovery,
+        );
+      }
       const content = choice?.message.content;
 
       if (!content) {
-        throw new ProviderRequestError(`${provider.name} returned an empty response`, true);
+        throw new ProviderRequestError(`${provider.name} returned an empty response`, "retry");
       }
 
       let generated: unknown;
       try {
         generated = JSON.parse(content);
       } catch {
-        throw new ProviderRequestError(`${provider.name} returned invalid structured output`, true);
+        throw new ProviderRequestError(
+          `${provider.name} returned invalid structured output`,
+          outputRecovery,
+        );
       }
 
-      const object = pullRequestSchema.parse(generated);
-      const inputTokens = payload.usage?.prompt_tokens ?? 0;
-      const outputTokens = payload.usage?.completion_tokens ?? 0;
+      const result = pullRequestSchema.safeParse(generated);
+      if (
+        !result.success ||
+        (!input.pullRequestTemplate?.trim() && hasRepeatedParagraph(result.data.description))
+      ) {
+        const corrections = result.success
+          ? "Remove repeated paragraphs from the description."
+          : validationFeedback(result.error);
+        retryHint = `\n\nThe previous output failed validation. ${corrections}`;
+        throw new ProviderRequestError(
+          `${provider.name} returned output that failed validation: ${corrections}`,
+          result.success ? outputRecovery : "retry",
+        );
+      }
+      const inputTokens = payload.data.usage?.prompt_tokens ?? 0;
+      const outputTokens = payload.data.usage?.completion_tokens ?? 0;
 
       return {
-        object,
+        object: result.data,
         usage: {
           inputTokens,
           outputTokens,
-          totalTokens: payload.usage?.total_tokens ?? inputTokens + outputTokens,
+          totalTokens: payload.data.usage?.total_tokens ?? inputTokens + outputTokens,
         },
         finishReason: choice.finish_reason ?? "unknown",
       };
     } catch (error) {
-      lastError = error;
-      if (error instanceof ProviderRequestError && !error.retryable) throw error;
-      if (attempt === maxRetries) break;
+      if (
+        !(error instanceof ProviderRequestError) ||
+        error.recovery === "stop" ||
+        attempt >= maxRetries
+      ) {
+        throw error;
+      }
+      if (error.recovery === "json_object") useJsonObject = true;
+      if (error.retryAfterMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, error.retryAfterMs));
+      }
     }
   }
-
-  if (lastError instanceof z.ZodError) {
-    throw new Error(
-      `${provider.name} returned output that failed validation: ${lastError.message}`,
-    );
-  }
-  throw lastError instanceof Error ? lastError : new Error(`${provider.name} request failed`);
 }
 
 export async function generatePullRequest(
@@ -333,22 +426,20 @@ export async function generatePullRequest(
     config.get("TIMEOUT"),
     config.get("MAX_RETRIES"),
   ]);
-  const availableLabels = getAvailableLabels(customLabelsConfig);
-  const prompt = buildPrompt({
+  const input = {
     locale,
     sourceBranch,
     targetBranch,
     additionalGuidance: context,
-    availableLabels,
+    availableLabels: getAvailableLabels(customLabelsConfig),
     commitMessages: commits.map((commit) => commit.message),
     pullRequestTemplate: template,
-  });
+  };
 
   return generateWithRetries(
     provider,
     apiKey,
-    prompt,
-    availableLabels,
+    input,
     Number.parseInt(timeout, 10),
     Number.parseInt(maxRetries, 10),
   );

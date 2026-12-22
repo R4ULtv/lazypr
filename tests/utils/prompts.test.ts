@@ -74,6 +74,14 @@ describe("buildPrompt", () => {
     expect(prompt).toContain('"pullRequestTemplate": null');
   });
 
+  test("keeps a single commit concise unless a template supplies the structure", () => {
+    const input = { ...baseInput, commitMessages: ["fix: clear stale results"] };
+    expect(buildPrompt(input)).toContain("one short paragraph");
+    expect(buildPrompt({ ...input, pullRequestTemplate: "## Summary" })).not.toContain(
+      "one short paragraph",
+    );
+  });
+
   test("preserves a supplied template without allowing unsupported claims", () => {
     const template = "---\ntitle: Feature\n---\n## Summary\n## Testing\n- [ ] Added tests";
     const prompt = buildPrompt({ ...baseInput, pullRequestTemplate: template });

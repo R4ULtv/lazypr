@@ -61,11 +61,10 @@ const maskConfigValue = (key: string, value: string): string => {
 };
 
 // Simple error handler
-const exitWithError = (message: string): never => {
+function exitWithError(message: string): never {
   cancel(message);
   process.exit(1);
-  throw new Error(message);
-};
+}
 
 // Simple success message
 const success = (message: string): void => {
@@ -286,7 +285,7 @@ const createPullRequest = async (
     const filterEnabled = options.filter !== false && filterCommitsConfig === "true";
 
     if (!isProviderType(provider)) {
-      return exitWithError(`Unknown provider: ${provider}`);
+      exitWithError(`Unknown provider: ${provider}`);
     }
 
     displayConfigBadge({
@@ -473,7 +472,7 @@ const interactiveProviderPicker = async (): Promise<void> => {
   }
 
   if (!isProviderType(selected)) {
-    return exitWithError(`Unknown provider: ${selected}`);
+    exitWithError(`Unknown provider: ${selected}`);
   }
 
   await config.set("PROVIDER", selected);
@@ -502,7 +501,7 @@ const interactiveApiKeyEntry = async (): Promise<void> => {
   }
 
   if (!isProviderType(chosenProvider)) {
-    return exitWithError(`Unknown provider: ${chosenProvider}`);
+    exitWithError(`Unknown provider: ${chosenProvider}`);
   }
   const provider = chosenProvider;
   const apiKeyLink = getApiKeyLink(provider);

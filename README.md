@@ -122,6 +122,14 @@ Settings are stored in `~/.lazypr` as `KEY=value` entries.
 
 Supported locales: `en`, `es`, `pt`, `fr`, `de`, `it`, `ja`, `ko`, `zh`, `ru`, `nl`, `pl`, and `tr`.
 
+### Generation retries
+
+If Groq rejects the generated JSON or returns malformed or truncated content, lazypr retries in JSON object mode with the same model. Every response still has to pass local checks for the title, description, and allowed labels. If a check fails, lazypr tells the model which requirement it missed on the next attempt.
+
+All retries share the `MAX_RETRIES` limit. The default allows up to three requests in total. Set `MAX_RETRIES=0` to disable retries.
+
+When a provider rate-limits a request and sends a `Retry-After` header, lazypr waits before retrying. If the requested wait exceeds `TIMEOUT`, lazypr reports the rate limit immediately.
+
 ## Templates and filtering
 
 lazypr discovers GitHub PR templates in `.github` and `docs`. Use `--template` to select one or pass its name or path:

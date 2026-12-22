@@ -227,10 +227,120 @@ describe("generatePullRequest", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  test("does not immediately retry when the provider requires a long wait", async () => {
+    await configureGroq("TIMEOUT=1000\n");
+    queuedResults = [
+      Response.json({ message: "Rate limited" }, { status: 429, headers: { "Retry-After": "30" } }),
+    ];
+    await expect(generatePullRequest("feature/test", "main", SAMPLE_COMMITS)).rejects.toThrow(
+      "groq request failed (429): Rate limited",
+    );
+    expect(requests).toHaveLength(1);
+  });
+
+  test.each([
+    { code: "json_validate_failed", message: "Invalid output" },
+    { message: "Generated JSON does not match the expected schema. Please adjust your prompt." },
+    { message: "Failed to generate JSON. Please adjust your prompt." },
+  ])("recovers from Groq rejecting generated JSON (%o)", async (error) => {
+    await configureGroq("MAX_RETRIES=1\nCUSTOM_LABELS=security\n");
+    const pr = { ...validPullRequest, labels: ["security"] };
+    queuedResults = [
+      Response.json({ error: { ...error, failed_generation: "discard this" } }, { status: 400 }),
+      completionResponse(pr),
+    ];
+
+    const result = await generatePullRequest("feature/test", "main", SAMPLE_COMMITS);
+    expect(result.object).toEqual(pr);
+    expect(requests).toHaveLength(2);
+    const [first, retry] = requests.map((r) => JSON.parse(String(r.init?.body)));
+    expect(first.response_format.json_schema.strict).toBe(true);
+    expect(retry).toEqual({ ...first, response_format: { type: "json_object" } });
+    expect(retry.messages[1].content).toContain('"labels" must be a non-empty array');
+    expect(retry.messages[1].content).toContain("security");
+  });
+
+  test("validates the fallback response and shares one retry limit", async () => {
+    await configureGroq("MAX_RETRIES=2\n");
+    queuedResults = [
+      completionResponse(undefined, { status: 400, error: "Failed to generate JSON." }),
+      completionResponse({ ...validPullRequest, labels: ["unknown"] }),
+      completionResponse({ ...validPullRequest, labels: [] }),
+    ];
+    await expect(generatePullRequest("feature/test", "main", SAMPLE_COMMITS)).rejects.toThrow(
+      "groq returned output that failed validation: Choose at least one label",
+    );
+    expect(requests).toHaveLength(3);
+    const last = JSON.parse(String(requests[2]?.init?.body));
+    expect(last.response_format).toEqual({ type: "json_object" });
+    expect(last.messages[1].content).toContain("Choose at least one label");
+  });
+
+  test("respects disabled retries for Groq validation errors", async () => {
+    await configureGroq("MAX_RETRIES=0\n");
+    queuedResults = [
+      completionResponse(undefined, { status: 400, error: "Failed to generate JSON." }),
+    ];
+    await expect(generatePullRequest("feature/test", "main", SAMPLE_COMMITS)).rejects.toThrow(
+      "groq failed to generate JSON",
+    );
+    expect(requests).toHaveLength(1);
+  });
+
+  test("does not retry an invalid request schema", async () => {
+    await configureGroq();
+    queuedResults = [completionResponse(undefined, { status: 400, error: "Invalid JSON schema" })];
+    await expect(generatePullRequest("feature/test", "main", SAMPLE_COMMITS)).rejects.toThrow(
+      "groq request failed (400): Invalid JSON schema",
+    );
+    expect(requests).toHaveLength(1);
+  });
+
+  test("keeps the JSON object fallback specific to Groq", async () => {
+    await writeFile(TEST_CONFIG_FILE, `PROVIDER=cerebras\nCEREBRAS_API_KEY=${CEREBRAS_TEST_KEY}\n`);
+    queuedResults = [
+      completionResponse(undefined, { status: 400, error: "Failed to generate JSON." }),
+    ];
+    await expect(generatePullRequest("feature/test", "main", SAMPLE_COMMITS)).rejects.toThrow(
+      "cerebras request failed (400)",
+    );
+    expect(requests).toHaveLength(1);
+  });
+
+  test("recovers from malformed envelopes and invalid model JSON", async () => {
+    await configureGroq("MAX_RETRIES=2\n");
+    queuedResults = [
+      Response.json({ choices: [] }),
+      Response.json({ choices: [{ message: { content: "{broken" } }] }),
+      completionResponse(),
+    ];
+    const result = await generatePullRequest("feature/test", "main", SAMPLE_COMMITS);
+    expect(requests).toHaveLength(3);
+    expect(JSON.parse(String(requests[2]?.init?.body)).response_format.type).toBe("json_object");
+    expect(result.object).toEqual(validPullRequest);
+  });
+
+  test("requests a shorter response when the output token limit is reached", async () => {
+    await configureGroq("MAX_RETRIES=1\n");
+    queuedResults = [
+      Response.json({ choices: [{ finish_reason: "length", message: { content: null } }] }),
+      completionResponse(),
+    ];
+    const result = await generatePullRequest("feature/test", "main", SAMPLE_COMMITS);
+    expect(result.object).toEqual(validPullRequest);
+    const retry = JSON.parse(String(requests[1]?.init?.body));
+    expect(retry.messages[1].content).toContain("The previous response was cut off");
+    expect(retry.response_format.type).toBe("json_object");
+  });
+
   test("retries output that fails local validation", async () => {
     await configureGroq("MAX_RETRIES=1\n");
     queuedResults = [
-      completionResponse({ title: "Bad", description: "Too short", labels: ["enhancement"] }),
+      completionResponse({
+        title: "Bad",
+        description: "Too short".padEnd(120),
+        labels: ["enhancement"],
+      }),
       completionResponse(),
     ];
 
@@ -238,6 +348,11 @@ describe("generatePullRequest", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(result.object).toEqual(validPullRequest);
+    const retry = JSON.parse(String(requests[1]?.init?.body));
+    expect(retry.response_format.json_schema.strict).toBe(true);
+    expect(retry.messages[1].content).toContain("Use a title of 5-100 characters");
+    expect(retry.messages[1].content).toContain("Write at least 100 characters");
+    expect(retry.messages[1].content).not.toContain("Too short");
   });
 
   test("rejects output with fields outside the local Zod contract", async () => {
@@ -251,6 +366,33 @@ describe("generatePullRequest", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(result.object).toEqual(validPullRequest);
+  });
+
+  test("retries repeated paragraphs while respecting template content", async () => {
+    await configureGroq("MAX_RETRIES=1\n");
+    const repeated = {
+      ...validPullRequest,
+      description: [validPullRequest.description, validPullRequest.description].join("\n\n"),
+    };
+    queuedResults = [
+      completionResponse(repeated),
+      completionResponse(),
+      completionResponse(repeated),
+    ];
+    const result = await generatePullRequest("feature/test", "main", SAMPLE_COMMITS);
+    expect(result.object).toEqual(validPullRequest);
+    const retry = JSON.parse(String(requests[1]?.init?.body));
+    expect(retry.messages[1].content).toContain("Remove repeated paragraphs");
+    expect(retry.response_format.type).toBe("json_object");
+
+    const templated = await generatePullRequest(
+      "feature/test",
+      "main",
+      SAMPLE_COMMITS,
+      repeated.description,
+    );
+    expect(templated.object).toEqual(repeated);
+    expect(requests).toHaveLength(3);
   });
 
   test("uses zero token counts when the provider omits usage", async () => {

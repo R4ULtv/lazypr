@@ -156,6 +156,10 @@ describe("CONFIG_SCHEMA", () => {
   });
 
   describe("MAX_RETRIES validation", () => {
+    test("rejects retry counts that overflow the attempt counter", () => {
+      expect(() => CONFIG_SCHEMA.MAX_RETRIES.validate("9".repeat(400))).toThrow();
+    });
+
     test("should accept valid positive numbers", () => {
       expect(() => CONFIG_SCHEMA.MAX_RETRIES.validate("5")).not.toThrow();
       expect(CONFIG_SCHEMA.MAX_RETRIES.validate("5")).toBe("5");

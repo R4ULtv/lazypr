@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/) and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [2.1.0] - 2026-12-22
+
+### Fixed
+
+- Retry Groq JSON generation errors within the configured retry limit. Give the model specific feedback when an output is incomplete or fails local validation.
+- Retry repeated paragraphs in descriptions generated without a template and respect provider rate-limit delays up to the configured timeout.
+- Make both `lazypr` and `lzp` executable after local builds.
+
+### Changed
+
+- Updated runtime dependencies, development tools, and GitHub Actions. CI now builds and checks both CLI entry points.
+
 ## [2.0.0] - 2026-09-03
 
 ### Changed

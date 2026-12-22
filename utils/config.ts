@@ -98,7 +98,7 @@ export const CONFIG_SCHEMA = {
     default: "2",
     validate: (v: string) => {
       const num = Number.parseInt(v, 10);
-      if (Number.isNaN(num) || num < 0)
+      if (!Number.isSafeInteger(num) || num < 0)
         throw new Error("MAX_RETRIES must be a non-negative number");
       return num.toString();
     },
